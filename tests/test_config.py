@@ -130,3 +130,51 @@ def test_save_config_is_atomic_when_write_fails(tmp_path, monkeypatch):
     # The previous config (and its pairing token) survives, and no temp files are left.
     assert cfg_file.read_text(encoding="utf-8") == original
     assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"[]", b'"text"', b"{broken", b'{"device": "\xff"}', b""],
+)
+def test_load_config_ignores_damaged_file(tmp_path, monkeypatch, caplog, content):
+    config_file = tmp_path / "config.json"
+    config_file.write_bytes(content)
+    monkeypatch.setattr(config, "CONFIG_FILE", str(config_file))
+    config.load_config()
+    assert config.get_current_device() is None
+    assert config.get_discovered_devices() == []
+    assert "Ignoring" in caplog.text
+
+
+def test_load_config_drops_unusable_devices(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.json"
+    monkeypatch.setattr(config, "CONFIG_FILE", str(config_file))
+
+    config_file.write_text('{"device": "x", "discovered_devices": null}')
+    config.load_config()
+    assert config.get_current_device() is None
+    assert config.get_discovered_devices() == []
+
+    config_file.write_text(
+        '{"device": {"ip": "10.0.0.5", "samsung_token": "t"},'
+        ' "discovered_devices": [null, {"name": "no ip"}, {"ip": "10.0.0.6"}]}'
+    )
+    config.load_config()
+    assert config.get_current_device() == {
+        "ip": "10.0.0.5",
+        "samsung_token": "t",
+        "name": "TV (10.0.0.5)",
+    }
+    assert [d["name"] for d in config.get_discovered_devices()] == ["TV (10.0.0.6)"]
+
+
+def test_make_json_serializable_handles_objects():
+    class Point:
+        def __init__(self):
+            self.xy = (1, 2)
+
+    assert config.make_json_serializable({1: Point(), "n": None}) == {
+        "1": {"xy": [1, 2]},
+        "n": None,
+    }
+    assert config.make_json_serializable({3}) == "{3}"

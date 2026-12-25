@@ -14,19 +14,20 @@ def _sigterm_handler(sig: int, frame: Any) -> None:
     sys.exit(0)
 
 
-def main() -> None:
-    """Main entry point."""
+def main() -> int:
+    """Main entry point. Returns the process exit code."""
     atexit.register(cleanup_on_exit)
     # Leave SIGINT as Python's default handler so KeyboardInterrupt works properly
     # for interactive menus, ffmpeg cancellation, and playback stopping.
     signal.signal(signal.SIGTERM, _sigterm_handler)
 
     try:
-        run_cli()
+        return run_cli()
     except KeyboardInterrupt:
         cleanup_on_exit()
         print("👋 Goodbye!")
+        return 130  # conventional exit code for Ctrl+C
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

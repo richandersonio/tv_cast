@@ -24,6 +24,22 @@ def _sanitize_video_id(video_id: Any, fallback_url: str) -> str:
     return cleaned
 
 
+# yt-dlp intermediates left by an interrupted download, e.g. "<id>.f137.mp4" (video
+# without audio) and "<id>.temp.mp4" (partial merge).
+_PARTIAL_DOWNLOAD_RE = re.compile(r"\.(?:f\d+(?:-\w+)*|temp)\.mp4$")
+
+
+def list_finished_downloads() -> list[str]:
+    """List filenames of completed downloads in the YouTube cache."""
+    if not os.path.exists(YOUTUBE_CACHE_DIR):
+        return []
+    return [
+        name
+        for name in os.listdir(YOUTUBE_CACHE_DIR)
+        if name.endswith(".mp4") and not _PARTIAL_DOWNLOAD_RE.search(name)
+    ]
+
+
 def download_youtube(
     url: str,
     cancel_event: threading.Event | None = None,
@@ -104,6 +120,9 @@ def download_youtube(
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
+        if not os.path.exists(output_path):
+            print("\n❌ Download failed: no video file was produced")
+            return None
         return output_path
     except (_DownloadCancelled, KeyboardInterrupt):
         print("\n❌ Download cancelled")
@@ -113,43 +132,34 @@ def download_youtube(
         return None
 
 
+def _read_cached_title(video_id: str) -> str | None:
+    """Read a cached video's title, or None if its metadata is missing or damaged."""
+    info_file = os.path.join(YOUTUBE_CACHE_DIR, f"{video_id}.info.json")
+    try:
+        with open(info_file, encoding="utf-8") as f:
+            info = json.load(f)
+    except (ValueError, OSError):
+        return None
+    title = info.get("title") if isinstance(info, dict) else None
+    return str(title) if title else None
+
+
 def find_cached_youtube_videos() -> list[dict[str, Any]]:
     """Find all cached YouTube videos with their titles."""
-    if not os.path.exists(YOUTUBE_CACHE_DIR):
-        return []
-
     videos: list[dict[str, Any]] = []
-    for file in os.listdir(YOUTUBE_CACHE_DIR):
-        if file.endswith(".mp4"):
-            file_path = os.path.join(YOUTUBE_CACHE_DIR, file)
-            size = os.path.getsize(file_path)
-            video_id = file.removesuffix(".mp4")
-
-            title: str | None = None
-            info_file = os.path.join(YOUTUBE_CACHE_DIR, f"{video_id}.info.json")
-            if os.path.exists(info_file):
-                try:
-                    with open(info_file, encoding="utf-8") as f:
-                        info = json.load(f)
-                        raw_title = info.get("title")
-                        title = str(raw_title) if raw_title else video_id
-                except (json.JSONDecodeError, OSError):
-                    pass
-
-            if not title:
-                title = video_id
-
-            hls_cached, _ = is_cached(file_path)
-
-            videos.append(
-                {
-                    "id": video_id,
-                    "title": title,
-                    "path": file_path,
-                    "size": size,
-                    "hls_cached": hls_cached,
-                }
-            )
+    for file in list_finished_downloads():
+        file_path = os.path.join(YOUTUBE_CACHE_DIR, file)
+        video_id = file.removesuffix(".mp4")
+        hls_cached, _ = is_cached(file_path)
+        videos.append(
+            {
+                "id": video_id,
+                "title": _read_cached_title(video_id) or video_id,
+                "path": file_path,
+                "size": os.path.getsize(file_path),
+                "hls_cached": hls_cached,
+            }
+        )
 
     videos.sort(key=lambda x: x["title"].lower())
     return videos

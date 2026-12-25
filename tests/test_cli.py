@@ -6,7 +6,7 @@ import signal
 import pytest
 
 from tv_cast import __main__ as main_mod
-from tv_cast import cli, config, conversion
+from tv_cast import cli, config, conversion, youtube
 
 TV = {"name": "Living Room TV", "ip": "192.168.1.50", "castable": True}
 
@@ -16,7 +16,7 @@ def isolated_config(tmp_path, monkeypatch):
     """Point config at a temp dir and restore global device state afterwards."""
     monkeypatch.setattr(config, "CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / "config.json"))
-    monkeypatch.setattr(cli, "YOUTUBE_CACHE_DIR", str(tmp_path / "youtube"))
+    monkeypatch.setattr(youtube, "YOUTUBE_CACHE_DIR", str(tmp_path / "youtube"))
     monkeypatch.setattr(conversion, "IMAGE_CACHE_DIR", str(tmp_path / "images"))
     old_device = config.get_current_device()
     old_devices = config.get_discovered_devices()
@@ -401,3 +401,52 @@ def test_run_interactive_routes_menu_choices(monkeypatch):
 
     cli.run_interactive()
     assert [c[0] for c in calls] == ["playback", "devices", "clear"]
+
+
+# --- exit codes ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_run_cli_exit_code_reflects_result(monkeypatch, ok):
+    config.set_current_device(dict(TV))
+    config.save_config()
+    calls = []
+    monkeypatch.setattr(cli, "cast_video", _record_async(calls, "cast", ok))
+    monkeypatch.setattr(cli, "stop_playback", _record_async(calls, "stop", ok))
+    monkeypatch.setattr(cli, "image_to_video", _record(calls, "img", "x.mp4"))
+    monkeypatch.setattr(cli.os.path, "exists", lambda _path: True)
+    expected = 0 if ok else 1
+    assert cli.run_cli(["movie.mp4"]) == expected
+    assert cli.run_cli(["--stop"]) == expected
+    assert cli.run_cli(["--image", "a.png"]) == expected
+
+
+def test_run_cli_exit_code_without_device_or_with_bad_ip():
+    for argv in (
+        ["movie.mp4"],
+        ["--image", "a.png"],
+        ["--rio"],
+        ["--rio-live"],
+        ["--tv-state"],
+        ["--tv-apps"],
+        ["--stop"],
+        ["--device", "not-an-ip"],
+    ):
+        assert cli.run_cli(argv) == 1, argv
+    assert cli.run_cli(["--status"]) == 0
+
+
+def test_main_returns_exit_code(monkeypatch, capsys):
+    monkeypatch.setattr(main_mod.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(main_mod.atexit, "register", lambda *args: None)
+    monkeypatch.setattr(main_mod, "run_cli", lambda: 1)
+    assert main_mod.main() == 1
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main_mod, "run_cli", interrupted)
+    assert main_mod.main() == 130
+    assert "Goodbye" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main_mod._sigterm_handler(15, None)

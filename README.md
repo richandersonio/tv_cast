@@ -78,7 +78,8 @@ uv run tv-cast --version              # Show the version
 uv run tv-cast -v video.mp4           # Verbose debug logging on stderr
 ```
 
-Settings, pairing tokens and caches live in `~/.tv_cast/`.
+Settings, pairing tokens and caches live in `~/.tv_cast/`. Commands exit with a
+non-zero status when they fail, so they can be used in scripts.
 
 ## How it works
 

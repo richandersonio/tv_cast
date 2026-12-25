@@ -107,3 +107,63 @@ def test_find_cached_youtube_videos_uses_removesuffix(tmp_path, monkeypatch):
     assert results[0]["id"] == video_id
     assert results[0]["title"] == "My Clip"
     assert results[0]["hls_cached"] is True
+
+
+def test_interrupted_downloads_are_not_listed(tmp_path, monkeypatch):
+    monkeypatch.setattr(youtube, "YOUTUBE_CACHE_DIR", str(tmp_path))
+    for name in ("ok.mp4", "a.f137.mp4", "a.f399-drc.mp4", "a.temp.mp4", "b.mp4.part"):
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "ok.info.json").write_bytes(b"[]")  # Damaged metadata
+    videos = youtube.find_cached_youtube_videos()
+    assert [(v["id"], v["title"]) for v in videos] == [("ok", "ok")]
+
+
+def _install_fake_yt_dlp(monkeypatch, info=None, error=None):
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=False):
+            return info
+
+        def download(self, urls):
+            for hook in self.opts["progress_hooks"]:
+                hook({"status": "downloading"})
+                hook({"status": "finished"})
+            if error:
+                raise error
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(YoutubeDL=FakeYoutubeDL))
+
+
+def test_download_failures_return_none(monkeypatch, capsys):
+    _install_fake_yt_dlp(monkeypatch, info=None)
+    assert youtube.download_youtube("https://youtu.be/abc123") is None
+    assert "empty response" in capsys.readouterr().out
+
+    _install_fake_yt_dlp(monkeypatch, info={"id": "a"}, error=RuntimeError("HTTP 403"))
+    assert youtube.download_youtube("https://youtu.be/abc123") is None
+    assert "HTTP 403" in capsys.readouterr().out
+
+    _install_fake_yt_dlp(monkeypatch, info={"id": "a"})
+    assert youtube.download_youtube("https://youtu.be/abc123") is None
+    assert "no video file" in capsys.readouterr().out
+
+
+def test_download_uses_cache_and_honours_early_cancel(monkeypatch):
+    _install_fake_yt_dlp(monkeypatch, info={"id": "a"}, error=AssertionError)
+    cancelled = threading.Event()
+    cancelled.set()
+    assert youtube.download_youtube("https://youtu.be/abc123", cancelled) is None
+
+    os.makedirs(youtube.YOUTUBE_CACHE_DIR)
+    cached = os.path.join(youtube.YOUTUBE_CACHE_DIR, "a.mp4")
+    with open(cached, "wb") as f:
+        f.write(b"x")
+    assert youtube.download_youtube("https://youtu.be/abc123") == cached

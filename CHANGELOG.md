@@ -2,6 +2,15 @@
 
 Date-based history of key changes to `tv-cast`, newest first.
 
+## 2026-12-24
+
+- **Conversion — no more truncated videos:** Pressing `q` during a conversion no longer cuts the video short and caches it as complete. Conversions also no longer hang on files with unusual text in their tags, or fail on very long filenames.
+- **App restore — works when a cast fails:** If a cast fails partway, or you press `Ctrl+C` while YouTube is opening, the TV goes back to what it was showing.
+- **Device discovery:** Scans now include TVs that answer late, and the macOS network scan no longer comes back empty when name lookups are slow. Streams use the network that reaches your TV, even with a VPN on.
+- **Exit codes:** Failed commands now exit with a non-zero status, and `Ctrl+C` outside playback exits with 130.
+- **Reliability:** A damaged config file no longer stops the app from starting, interrupted YouTube downloads are no longer listed as playable, live streams report encoder crashes, and dropped TV connections no longer print tracebacks.
+- **Code quality:** File and live casting now share one playback path. The test suite grew from 121 to 215 tests, with coverage up from 72% to 93% and a 90% minimum.
+
 ## 2026-11-25
 
 - **Native YouTube casting — cleaner finish:** After a native YouTube cast stops, the TV's YouTube app now closes instead of staying on its home screen.

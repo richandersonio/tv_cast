@@ -9,7 +9,6 @@ from collections.abc import Sequence
 from .casting import cast_live_rio, cast_video, get_av_transport, stop_playback
 from .config import (
     APP_VERSION,
-    YOUTUBE_CACHE_DIR,
     forget_device,
     get_current_device,
     get_discovered_devices,
@@ -35,6 +34,7 @@ from .tv_state import (
     pair_and_fetch_installed_apps,
 )
 from .utils import is_valid_ip
+from .youtube import list_finished_downloads
 
 
 def _non_negative_int(value: str) -> int:
@@ -66,9 +66,7 @@ def show_status() -> None:
     hls_count = count_hls_cache_entries()
     print(f"   HLS conversions: {hls_count}")
 
-    yt_count = 0
-    if os.path.exists(YOUTUBE_CACHE_DIR):
-        yt_count = len([f for f in os.listdir(YOUTUBE_CACHE_DIR) if f.endswith(".mp4")])
+    yt_count = len(list_finished_downloads())
     print(f"   YouTube downloads: {yt_count}")
 
     img_count = count_image_cache_entries(include_rio=False)
@@ -167,62 +165,66 @@ def set_device_by_ip(ip: str) -> bool:
     return True
 
 
-def cast_image_cli(image_path: str, duration: int, restore: bool = True) -> None:
+def cast_image_cli(image_path: str, duration: int, restore: bool = True) -> bool:
     """Cast an image from CLI."""
     current_device = get_current_device()
 
     if not current_device:
         print("❌ No device selected. Use --scan and --device IP to set one.")
-        return
+        return False
 
     if not os.path.exists(image_path):
         print(f"❌ Image not found: {image_path}")
-        return
+        return False
 
     _, ext = os.path.splitext(image_path.lower())
     if ext not in {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}:
         print(f"❌ Unsupported image format: {ext}")
-        return
+        return False
 
     video_path = image_to_video(image_path, duration=duration)
     if video_path:
-        asyncio.run(cast_video(video_path, duration=duration + 2, restore=restore))
-    else:
-        print("❌ Failed to convert image")
+        return asyncio.run(
+            cast_video(video_path, duration=duration + 2, restore=restore)
+        )
+    print("❌ Failed to convert image")
+    return False
 
 
-def cast_rio_cli(duration: int, restore: bool = True) -> None:
+def cast_rio_cli(duration: int, restore: bool = True) -> bool:
     """Cast the dancing RIO logo animation from CLI."""
     current_device = get_current_device()
 
     if not current_device:
         print("❌ No device selected. Use --scan and --device IP to set one.")
-        return
+        return False
 
     video_path = create_dancing_rio_video(duration=duration)
     if video_path:
-        asyncio.run(cast_video(video_path, duration=duration + 2, restore=restore))
-    else:
-        print("❌ Failed to generate dancing RIO animation")
+        return asyncio.run(
+            cast_video(video_path, duration=duration + 2, restore=restore)
+        )
+    print("❌ Failed to generate dancing RIO animation")
+    return False
 
 
-def cast_rio_live_cli(duration: int, restore: bool = True) -> None:
+def cast_rio_live_cli(duration: int, restore: bool = True) -> bool:
     """Stream the dancing RIO logo live in real time from CLI."""
     current_device = get_current_device()
 
     if not current_device:
         print("❌ No device selected. Use --scan and --device IP to set one.")
-        return
+        return False
 
-    asyncio.run(cast_live_rio(duration=duration, restore=restore))
+    return asyncio.run(cast_live_rio(duration=duration, restore=restore))
 
 
-async def show_tv_state_cli() -> None:
+async def show_tv_state_cli() -> bool:
     """Query and display what the selected TV is currently showing/playing."""
     current_device = get_current_device()
     if not current_device:
         print("❌ No device selected. Use --scan and --device IP to set one.")
-        return
+        return False
 
     cached_apps = current_device.get("installed_apps")
     extra_apps = cached_apps if isinstance(cached_apps, dict) else None
@@ -231,14 +233,15 @@ async def show_tv_state_cli() -> None:
         current_device["ip"], av_transport=av_transport, extra_apps=extra_apps
     )
     print(format_tv_state(snapshot))
+    return True
 
 
-async def list_tv_apps_cli() -> None:
+async def list_tv_apps_cli() -> bool:
     """Discover installed TV apps (via paired WebSocket + local REST fallback) and cache them."""
     current_device = get_current_device()
     if not current_device:
         print("❌ No device selected. Use --scan and --device IP to set one.")
-        return
+        return False
 
     ip = current_device["ip"]
     saved_token = current_device.get("samsung_token")
@@ -267,7 +270,7 @@ async def list_tv_apps_cli() -> None:
 
     if not merged_apps:
         print("⚠️  No installed apps detected on TV.")
-        return
+        return False
 
     if not ws_apps:
         print(
@@ -283,6 +286,7 @@ async def list_tv_apps_cli() -> None:
         badge = " ← foreground" if visible else (" (running)" if running else "")
         print(f"   {app_id:18}  {name}{badge}")
     print("\n✅ Saved app list for --tv-state and auto-restore.")
+    return True
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -430,8 +434,8 @@ Examples:
     return parser
 
 
-def run_cli(argv: Sequence[str] | None = None) -> None:
-    """Run the command-line interface."""
+def run_cli(argv: Sequence[str] | None = None) -> int:
+    """Run the command-line interface. Returns the process exit code."""
     load_config()
 
     parser = build_parser()
@@ -440,12 +444,13 @@ def run_cli(argv: Sequence[str] | None = None) -> None:
 
     # Handle commands in priority order
     restore = not args.no_restore
+    ok = True
     if args.status:
         show_status()
     elif args.tv_state:
-        asyncio.run(show_tv_state_cli())
+        ok = asyncio.run(show_tv_state_cli())
     elif args.tv_apps:
-        asyncio.run(list_tv_apps_cli())
+        ok = asyncio.run(list_tv_apps_cli())
     elif args.list_devices:
         list_devices_cli()
     elif args.scan:
@@ -453,7 +458,7 @@ def run_cli(argv: Sequence[str] | None = None) -> None:
     elif args.scan_all:
         asyncio.run(scan_all_devices_cli())
     elif args.device:
-        set_device_by_ip(args.device)
+        ok = set_device_by_ip(args.device)
     elif args.select_device:
         asyncio.run(device_menu())
     elif args.forget:
@@ -461,22 +466,23 @@ def run_cli(argv: Sequence[str] | None = None) -> None:
     elif args.clear_cache:
         clear_cache()
     elif args.stop:
-        asyncio.run(stop_playback())
+        ok = asyncio.run(stop_playback())
     elif args.image:
-        cast_image_cli(args.image, args.duration or 10, restore=restore)
+        ok = cast_image_cli(args.image, args.duration or 10, restore=restore)
     elif args.rio:
-        cast_rio_cli(args.duration or 15, restore=restore)
+        ok = cast_rio_cli(args.duration or 15, restore=restore)
     elif args.rio_live:
-        cast_rio_live_cli(args.duration, restore=restore)
+        ok = cast_rio_live_cli(args.duration, restore=restore)
     elif args.video:
         current_device = get_current_device()
         if not current_device:
             print("❌ No device selected. Use --scan and --device IP to set one.")
-            return
-        asyncio.run(cast_video(args.video, args.duration, restore=restore))
+            return 1
+        ok = asyncio.run(cast_video(args.video, args.duration, restore=restore))
     else:
         # Interactive mode
         run_interactive()
+    return 0 if ok else 1
 
 
 def run_interactive() -> None:
