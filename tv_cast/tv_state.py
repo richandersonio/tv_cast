@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 YOUTUBE_APP_ID = "111299001912"
 
 KNOWN_SAMSUNG_APPS: dict[str, str] = {
-    "111299001912": "YouTube",
+    YOUTUBE_APP_ID: "YouTube",
     "3201707014489": "YouTube TV",
     "3201608010191": "YouTube Kids",
     "3201907018807": "Netflix",
@@ -188,6 +188,8 @@ def _parse_lounge_chunks(text: str) -> list[tuple[str, list[Any]]]:
             length = int(text[idx:nl].strip())
         except ValueError:
             break
+        if length < 0:  # would move idx backwards and loop forever
+            break
         chunk = text[nl + 1 : nl + 1 + length]
         idx = nl + 1 + length
         try:
@@ -246,6 +248,78 @@ async def _fetch_youtube_oembed(
     return None, None
 
 
+@dataclass
+class _LoungeConnection:
+    """A joined YouTube Lounge session and the events received while joining."""
+
+    base_params: dict[str, str]
+    events: list[tuple[str, list[Any]]]
+
+    def _session_arg(self, event_name: str) -> str | None:
+        for name, args in self.events:
+            if name == event_name and args and args[0]:
+                return str(args[0])
+        return None
+
+    @property
+    def can_send(self) -> bool:
+        """Whether the TV supplied the session IDs needed to send commands."""
+        return bool(self._session_arg("c") and self._session_arg("S"))
+
+    def params(self, **extra: str) -> dict[str, str]:
+        """Query parameters for a follow-up request in this session."""
+        return {
+            **self.base_params,
+            "SID": self._session_arg("c") or "",
+            "gsessionid": self._session_arg("S") or "",
+            "AID": str(len(self.events)),
+            **extra,
+        }
+
+
+async def _connect_lounge(
+    session: aiohttp.ClientSession,
+    screen_id: str,
+    *,
+    client_id: str,
+    lounge_base: str,
+) -> _LoungeConnection | None:
+    """Exchange a DIAL screenId for a Lounge token and join the TV's session."""
+    async with session.post(
+        f"{lounge_base}/pairing/get_lounge_token_batch",
+        data={"screen_ids": screen_id},
+    ) as resp:
+        if resp.status != 200:
+            return None
+        tok_data = await resp.json(content_type=None)
+    screens = tok_data.get("screens") if isinstance(tok_data, dict) else None
+    if not isinstance(screens, list) or not screens or not isinstance(screens[0], dict):
+        return None
+    lounge_token = screens[0].get("loungeToken")
+    if not lounge_token:
+        return None
+
+    base_params = {
+        "device": "REMOTE_CONTROL",
+        "id": client_id,
+        "name": "TV Cast",
+        "mdx-version": "3",
+        "loungeIdToken": lounge_token,
+        "VER": "8",
+        "v": "2",
+        "CVER": "1",
+        "app": "youtube-desktop",
+    }
+    async with session.post(
+        f"{lounge_base}/bc/bind",
+        params={**base_params, "RID": "1"},
+        data={"count": "0"},
+    ) as resp:
+        if resp.status != 200:
+            return None
+        return _LoungeConnection(base_params, _parse_lounge_chunks(await resp.text()))
+
+
 async def get_youtube_now_playing(
     ip: str,
     *,
@@ -270,49 +344,12 @@ async def get_youtube_now_playing(
             if not screen_id:
                 return None
 
-            # 2. Exchange screenId for a temporary Lounge token
-            async with session.post(
-                f"{lounge_base}/pairing/get_lounge_token_batch",
-                data={"screen_ids": screen_id},
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                tok_data = await resp.json(content_type=None)
-            screens = tok_data.get("screens") if isinstance(tok_data, dict) else None
-            if not screens or not isinstance(screens, list):
-                return None
-            lounge_token = screens[0].get("loungeToken")
-            if not lounge_token:
-                return None
-
-            base_params = {
-                "device": "REMOTE_CONTROL",
-                "id": "tv-cast-status",
-                "name": "TV Cast",
-                "mdx-version": "3",
-                "loungeIdToken": lounge_token,
-                "VER": "8",
-                "v": "2",
-                "CVER": "1",
-                "app": "youtube-desktop",
-            }
-
-            # 3. Initial bind (yields SID, gsessionid, and sometimes playlistModified)
-            async with session.post(
-                f"{lounge_base}/bc/bind",
-                params={**base_params, "RID": "1"},
-                data={"count": "0"},
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                init_events = _parse_lounge_chunks(await resp.text())
-
-            sid = next(
-                (args[0] for name, args in init_events if name == "c" and args), None
+            # 2. Join the TV's Lounge session (may already report what is playing)
+            lounge = await _connect_lounge(
+                session, screen_id, client_id="tv-cast-status", lounge_base=lounge_base
             )
-            gsid = next(
-                (args[0] for name, args in init_events if name == "S" and args), None
-            )
+            if lounge is None:
+                return None
 
             video_id: str | None = None
             list_id: str | None = None
@@ -345,25 +382,17 @@ async def get_youtube_now_playing(
                 return False
 
             got_now_playing = False
-            for name, args in init_events:
+            for name, args in lounge.events:
                 if _apply_event(name, args):
                     got_now_playing = True
 
-            # 4. Ask the TV for live nowPlaying (timestamp + playing/paused state)
-            if sid and gsid and not got_now_playing:
+            # 3. Ask the TV for live nowPlaying (timestamp + playing/paused state)
+            if lounge.can_send and not got_now_playing:
 
                 async def _listen_for_now_playing() -> None:
                     async with session.get(
                         f"{lounge_base}/bc/bind",
-                        params={
-                            **base_params,
-                            "SID": sid,
-                            "gsessionid": gsid,
-                            "RID": "rpc",
-                            "CI": "0",
-                            "AID": str(len(init_events)),
-                            "TYPE": "xmlhttp",
-                        },
+                        params=lounge.params(RID="rpc", CI="0", TYPE="xmlhttp"),
                     ) as stream_resp:
                         buf = ""
                         async for raw_line in stream_resp.content:
@@ -406,13 +435,7 @@ async def get_youtube_now_playing(
                     with contextlib.suppress(Exception):
                         async with session.post(
                             f"{lounge_base}/bc/bind",
-                            params={
-                                **base_params,
-                                "SID": sid,
-                                "gsessionid": gsid,
-                                "RID": "2",
-                                "AID": str(len(init_events)),
-                            },
+                            params=lounge.params(RID="2"),
                             data={
                                 "count": "1",
                                 "ofs": "0",
@@ -420,8 +443,11 @@ async def get_youtube_now_playing(
                             },
                         ):
                             pass
-                    with contextlib.suppress(TimeoutError):
+                    # Keep a video ID learned earlier even if the live stream breaks.
+                    try:
                         await asyncio.wait_for(listener, timeout=3.5)
+                    except Exception:
+                        logger.debug("No live nowPlaying event", exc_info=True)
                 finally:
                     if not listener.done():
                         listener.cancel()
@@ -477,47 +503,10 @@ async def _send_lounge_command(
             if not screen_id:
                 return False
 
-            async with session.post(
-                f"{lounge_base}/pairing/get_lounge_token_batch",
-                data={"screen_ids": screen_id},
-            ) as resp:
-                if resp.status != 200:
-                    return False
-                tok_data = await resp.json(content_type=None)
-            screens = tok_data.get("screens") if isinstance(tok_data, dict) else None
-            if not screens:
-                return False
-            lounge_token = screens[0].get("loungeToken")
-            if not lounge_token:
-                return False
-
-            base_params = {
-                "device": "REMOTE_CONTROL",
-                "id": client_id,
-                "name": "TV Cast",
-                "mdx-version": "3",
-                "loungeIdToken": lounge_token,
-                "VER": "8",
-                "v": "2",
-                "CVER": "1",
-                "app": "youtube-desktop",
-            }
-            async with session.post(
-                f"{lounge_base}/bc/bind",
-                params={**base_params, "RID": "1"},
-                data={"count": "0"},
-            ) as resp:
-                if resp.status != 200:
-                    return False
-                init_events = _parse_lounge_chunks(await resp.text())
-
-            sid = next(
-                (args[0] for name, args in init_events if name == "c" and args), None
+            lounge = await _connect_lounge(
+                session, screen_id, client_id=client_id, lounge_base=lounge_base
             )
-            gsid = next(
-                (args[0] for name, args in init_events if name == "S" and args), None
-            )
-            if not sid or not gsid:
+            if lounge is None or not lounge.can_send:
                 return False
 
             form: dict[str, str] = {"count": "1", "ofs": "0", "req0__sc": command}
@@ -526,13 +515,7 @@ async def _send_lounge_command(
 
             async with session.post(
                 f"{lounge_base}/bc/bind",
-                params={
-                    **base_params,
-                    "SID": sid,
-                    "gsessionid": gsid,
-                    "RID": "2",
-                    "AID": str(len(init_events)),
-                },
+                params=lounge.params(RID="2"),
                 data=form,
             ) as resp:
                 return 200 <= resp.status < 300
@@ -645,13 +628,13 @@ async def play_youtube_on_tv(
                 launched = False
                 with contextlib.suppress(Exception):
                     async with session.post(
-                        f"http://{host}:{api_port}/api/v2/applications/111299001912"
+                        f"http://{host}:{api_port}/api/v2/applications/{YOUTUBE_APP_ID}"
                     ) as resp:
                         launched = 200 <= resp.status < 300
                 if not launched and samsung_token:
                     launched = await _launch_app_via_ws(
                         ip,
-                        "111299001912",
+                        YOUTUBE_APP_ID,
                         samsung_token,
                         scheme=ws_scheme,
                         ws_port=ws_port,
@@ -780,7 +763,7 @@ async def get_tv_state(
         logger.debug("Best-effort step failed", exc_info=True)
 
     # 3. Query active YouTube video via DIAL + Lounge when YouTube is in foreground
-    if fetch_youtube and snapshot.visible_app_id == "111299001912":
+    if fetch_youtube and snapshot.visible_app_id == YOUTUBE_APP_ID:
         snapshot.youtube = await get_youtube_now_playing(ip)
 
     # 4. Query UPnP AVTransport state if connected
@@ -799,6 +782,15 @@ async def get_tv_state(
             snapshot.dlna_title = _extract_didl_title(meta)
 
     return snapshot
+
+
+def _decode_ws_payload(data: str) -> dict[str, Any]:
+    """Decode a TV WebSocket message, treating anything unexpected as empty."""
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 async def _launch_app_via_ws(
@@ -830,7 +822,7 @@ async def _launch_app_via_ws(
             msg = await asyncio.wait_for(ws.receive(), timeout=timeout)
             if msg.type != aiohttp.WSMsgType.TEXT:
                 return False
-            payload = json.loads(msg.data)
+            payload = _decode_ws_payload(msg.data)
             if payload.get("event") != "ms.channel.connect":
                 return False
             await ws.send_json(
@@ -879,12 +871,7 @@ async def _await_launch_confirmation(ws: Any, confirm_timeout: float) -> bool:
             return False
         if msg.type != aiohttp.WSMsgType.TEXT:
             continue
-        try:
-            payload = json.loads(msg.data)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
-            continue
+        payload = _decode_ws_payload(msg.data)
         event = payload.get("event")
         if event == "ms.error":
             return False
@@ -941,7 +928,7 @@ async def restore_tv_state(
             print(f"   ✅ Restored {app_label}")
             # If YouTube was actively playing a video, resume at the saved timestamp.
             if (
-                snapshot.visible_app_id == "111299001912"
+                snapshot.visible_app_id == YOUTUBE_APP_ID
                 and snapshot.youtube is not None
                 and snapshot.youtube.state == "1"
             ):
@@ -1065,7 +1052,7 @@ async def pair_and_fetch_installed_apps(
             if msg.type != aiohttp.WSMsgType.TEXT:
                 continue
 
-            payload = json.loads(msg.data)
+            payload = _decode_ws_payload(msg.data)
             event = payload.get("event")
             if event == "ms.channel.connect":
                 data = payload.get("data") or {}
@@ -1104,10 +1091,13 @@ async def pair_and_fetch_installed_apps(
             if msg.type != aiohttp.WSMsgType.TEXT:
                 continue
 
-            payload = json.loads(msg.data)
+            payload = _decode_ws_payload(msg.data)
             if payload.get("event") == "ed.installedApp.get":
-                raw_apps = (payload.get("data") or {}).get("data") or []
-                for entry in raw_apps:
+                # Tolerate odd replies: raising here would discard the new token and
+                # make the user approve pairing on the TV again.
+                data = payload.get("data")
+                raw_apps = data.get("data") if isinstance(data, dict) else None
+                for entry in raw_apps if isinstance(raw_apps, list) else []:
                     if not isinstance(entry, dict):
                         continue
                     app_id = entry.get("appId")

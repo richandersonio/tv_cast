@@ -17,7 +17,7 @@ def test_create_dancing_rio_video_handles_missing_ffmpeg(tmp_path, monkeypatch):
     def raise_missing(*args, **kwargs):
         raise FileNotFoundError("ffmpeg missing")
 
-    monkeypatch.setattr(rio.subprocess, "run", raise_missing)
+    monkeypatch.setattr(conversion.subprocess, "run", raise_missing)
     assert rio.create_dancing_rio_video(duration=2) is None
 
 

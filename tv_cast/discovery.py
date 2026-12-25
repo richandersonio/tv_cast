@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any, TypeGuard
 from urllib.parse import urljoin, urlparse
 
@@ -32,6 +33,11 @@ def _is_usable_host_ip(ip: str | None) -> TypeGuard[str]:
     )
 
 
+# Extra seconds for in-flight device descriptions once the SSDP search ends. Must stay
+# below the 2-second margin discover_all_devices() allows on top of the search.
+_DESCRIBE_GRACE = 1.5
+
+
 async def discover_dlna_devices(timeout: int = 5) -> list[dict[str, Any]]:
     """Discover DLNA Media Renderer devices on the network."""
     from async_upnp_client.aiohttp import AiohttpRequester
@@ -43,49 +49,52 @@ async def discover_dlna_devices(timeout: int = 5) -> list[dict[str, Any]]:
     requester = AiohttpRequester()
     factory = UpnpFactory(requester)
 
-    async def on_response(response: dict[str, Any]) -> None:
+    describe_tasks: set[asyncio.Task[None]] = set()
+
+    async def describe(location: str) -> None:
+        """Fetch a device description and record it if it can play media."""
+        try:
+            parsed = urlparse(location)
+            ip = parsed.hostname
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if not ip:
+                return
+
+            device = await factory.async_create_device(location)
+            av_service = next(
+                (
+                    service
+                    for service in device.services.values()
+                    if "AVTransport" in str(service.service_type)
+                ),
+                None,
+            )
+            if av_service is None:
+                return
+
+            name = device.friendly_name or f"Unknown ({ip})"
+            entry: dict[str, Any] = {
+                "name": name,
+                "ip": ip,
+                "port": port,
+                "location": location,
+                "type": "dlna",
+                "castable": True,
+            }
+            raw_control_url = getattr(av_service, "control_url", None)
+            if raw_control_url:
+                entry["control_url"] = urljoin(location, raw_control_url)
+
+            devices.append(entry)
+            print(f"   📺 {name} ({ip})")
+        except Exception:
+            logger.debug("Could not describe %s", location, exc_info=True)
+
+    async def on_response(response: Mapping[str, Any]) -> None:
         location = response.get("location", "")
         if location and location not in seen:
             seen.add(location)
-
-            try:
-                parsed = urlparse(location)
-                ip = parsed.hostname
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-
-                try:
-                    device = await factory.async_create_device(location)
-                    name = device.friendly_name or f"Unknown ({ip})"
-
-                    av_service = None
-                    for service in device.services.values():
-                        if "AVTransport" in str(service.service_type):
-                            av_service = service
-                            break
-
-                    if av_service is not None:
-                        control_url = None
-                        raw_control_url = getattr(av_service, "control_url", None)
-                        if raw_control_url:
-                            control_url = urljoin(location, raw_control_url)
-
-                        entry: dict[str, Any] = {
-                            "name": name,
-                            "ip": ip,
-                            "port": port,
-                            "location": location,
-                            "type": "dlna",
-                            "castable": True,
-                        }
-                        if control_url:
-                            entry["control_url"] = control_url
-
-                        devices.append(entry)
-                        print(f"   📺 {name} ({ip})")
-                except Exception:
-                    logger.debug("Best-effort step failed", exc_info=True)
-            except (ValueError, AttributeError):
-                pass
+            describe_tasks.add(asyncio.create_task(describe(location)))
 
     search_kwargs: dict[str, Any] = {
         "search_target": "urn:schemas-upnp-org:device:MediaRenderer:1",
@@ -105,6 +114,13 @@ async def discover_dlna_devices(timeout: int = 5) -> list[dict[str, Any]]:
                 await async_search(**search_kwargs)
             except Exception:
                 logger.debug("Best-effort step failed", exc_info=True)
+    finally:
+        # The search returns at its deadline without waiting for descriptions still
+        # being fetched, so give TVs that answered late a moment to finish.
+        if describe_tasks:
+            _, unfinished = await asyncio.wait(describe_tasks, timeout=_DESCRIBE_GRACE)
+            for task in unfinished:
+                task.cancel()
 
     return devices
 
@@ -286,7 +302,10 @@ def _parse_arp_output(output: str) -> list[dict[str, str]]:
 
         if ip_match and mac_match:
             ip = ip_match.group(1)
-            mac = mac_match.group(1).upper().replace("-", ":")
+            # macOS drops leading zeros ("0:17:f2:..."); pad so vendor lookup works.
+            mac = ":".join(
+                octet.zfill(2) for octet in re.split("[:-]", mac_match.group(1).upper())
+            )
 
             if (
                 "(incomplete)" in line.lower()
@@ -302,7 +321,10 @@ def _parse_arp_output(output: str) -> list[dict[str, str]]:
 def scan_arp_table() -> list[dict[str, str]]:
     """Get devices from the system ARP/neighbor table."""
     system = platform.system().lower()
-    if system in ("darwin", "windows"):
+    if system == "darwin":
+        # Without -n, macOS resolves every hostname and can exceed the timeout below.
+        commands = [["arp", "-an"]]
+    elif system == "windows":
         commands = [["arp", "-a"]]
     else:
         commands = [["arp", "-n"], ["ip", "neigh"]]

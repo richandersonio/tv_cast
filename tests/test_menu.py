@@ -6,7 +6,7 @@ import signal
 
 import pytest
 
-from tv_cast import config, conversion, menu
+from tv_cast import config, conversion, menu, youtube
 
 TV = {"name": "Living Room TV", "ip": "192.168.1.50", "castable": True}
 
@@ -17,7 +17,7 @@ def isolated_menu(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "CONFIG_DIR", str(tmp_path / ".cfg"))
     monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / ".cfg" / "config.json"))
-    monkeypatch.setattr(menu, "YOUTUBE_CACHE_DIR", str(tmp_path / ".yt"))
+    monkeypatch.setattr(youtube, "YOUTUBE_CACHE_DIR", str(tmp_path / ".yt"))
     monkeypatch.setattr(conversion, "IMAGE_CACHE_DIR", str(tmp_path / ".img"))
     monkeypatch.setattr(menu, "count_hls_cache_entries", lambda: 0)
     monkeypatch.setattr(menu, "find_cached_youtube_videos", list)

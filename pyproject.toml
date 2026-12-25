@@ -67,7 +67,7 @@ source = ["tv_cast"]
 branch = true
 
 [tool.coverage.report]
-fail_under = 70  # ratchet upward as coverage improves
+fail_under = 90  # ratchet upward as coverage improves
 exclude_also = [
     "if __name__ == .__main__.:",
     "if TYPE_CHECKING:",

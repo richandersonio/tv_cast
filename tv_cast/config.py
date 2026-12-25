@@ -6,7 +6,7 @@ import logging
 import os
 import tempfile
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any, TypedDict
+from typing import Any, TypedDict, TypeGuard
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,20 @@ def make_json_serializable(obj: Any) -> Any:
             return None
 
 
+def _is_valid_device(device: Any) -> TypeGuard[dict[str, Any]]:
+    """Return True if a saved entry has the IP address every device needs."""
+    return (
+        isinstance(device, dict)
+        and isinstance(device.get("ip"), str)
+        and bool(device["ip"])
+    )
+
+
+def _normalize_device(device: dict[str, Any]) -> dict[str, Any]:
+    """Return the device with a guaranteed display name."""
+    return {**device, "name": str(device.get("name") or f"TV ({device['ip']})")}
+
+
 def load_config() -> None:
     """Load saved configuration."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -105,10 +119,23 @@ def load_config() -> None:
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
                 config = json.load(f)
-                _state["current_device"] = config.get("device")
-                _state["discovered_devices"] = config.get("discovered_devices", [])
-        except (json.JSONDecodeError, OSError):
-            pass
+        except (ValueError, OSError) as e:  # includes bad JSON and bad UTF-8
+            logger.warning("Ignoring unreadable config file %s: %s", CONFIG_FILE, e)
+            return
+        if not isinstance(config, dict):
+            logger.warning("Ignoring malformed config file %s", CONFIG_FILE)
+            return
+
+        device = config.get("device")
+        _state["current_device"] = (
+            _normalize_device(device) if _is_valid_device(device) else None
+        )
+        discovered = config.get("discovered_devices")
+        _state["discovered_devices"] = [
+            _normalize_device(d)
+            for d in (discovered if isinstance(discovered, list) else [])
+            if _is_valid_device(d)
+        ]
 
 
 def save_config() -> None:

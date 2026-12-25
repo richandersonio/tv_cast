@@ -3,12 +3,11 @@
 import math
 import os
 import struct
-import subprocess
 import tempfile
 import zlib
 
 from .config import IMAGE_CACHE_DIR
-from .conversion import RIO_CACHE_PREFIX
+from .conversion import RIO_CACHE_PREFIX, render_cached_video
 
 # Bump version when visual styling changes so cached videos regenerate.
 _RIO_ASSET_VERSION = "v1"
@@ -409,18 +408,11 @@ def create_dancing_rio_video(duration: int = 15) -> str | None:
             tmp_output,
         ]
 
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        except FileNotFoundError:
-            print("❌ ffmpeg not found. Please install ffmpeg and try again.")
-            return None
+        error = render_cached_video(cmd, tmp_output, output_path)
 
-    if result.returncode != 0:
-        if os.path.exists(tmp_output):
-            os.remove(tmp_output)
-        print(f"❌ Failed to generate dancing RIO video: {result.stderr[-500:]}")
+    if error is not None:
+        print(f"❌ Failed to generate dancing RIO video: {error}")
         return None
 
-    os.replace(tmp_output, output_path)
     print(f"   ✅ Created {duration}s dancing RIO video")
     return output_path

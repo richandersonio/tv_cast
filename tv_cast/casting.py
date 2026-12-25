@@ -2,18 +2,19 @@
 
 import asyncio
 import contextlib
+import errno
 import functools
 import html
 import http.server
 import logging
 import os
-import socket
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -78,9 +79,12 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         return None
 
     def send_head(self):
-        path = self.translate_path(self.path)
         root = os.path.realpath(self.directory)
-        real_path = os.path.realpath(path)
+        try:
+            real_path = os.path.realpath(self.translate_path(self.path))
+        except ValueError:  # e.g. an encoded null byte
+            self.send_error(400, "Bad path")
+            return None
 
         if os.path.commonpath([root, real_path]) != root:
             self.send_error(403, "Forbidden")
@@ -103,6 +107,13 @@ class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # TVs routinely drop connections mid-segment when seeking or stopping.
+        if isinstance(sys.exception(), (ConnectionError, TimeoutError)):
+            logger.debug("TV closed a stream connection early", exc_info=True)
+            return
+        super().handle_error(request, client_address)
 
 
 def _uncancel_current_task() -> None:
@@ -371,7 +382,8 @@ async def _capture_previous_state(
     snapshot = await get_tv_state(
         device["ip"], av_transport=av_transport, extra_apps=extra_apps
     )
-    if app_state is not None:
+    # Ignore app_state from another TV (the user may have switched while reconnecting).
+    if app_state is not None and app_state.device_ip == snapshot.device_ip:
         snapshot.visible_app_id = app_state.visible_app_id
         snapshot.visible_app_name = app_state.visible_app_name
         snapshot.running_apps = list(app_state.running_apps)
@@ -390,7 +402,36 @@ async def _capture_previous_state(
     return snapshot if snapshot.has_restorable_state else None
 
 
-async def _wait_for_native_playback(duration: int) -> None:
+def _samsung_token() -> str | None:
+    device = get_current_device()
+    return device.get("samsung_token") if device else None
+
+
+async def _restore_if_replaced(
+    previous_state: TVStateSnapshot | None, av_transport: Any | None = None
+) -> None:
+    """Undo a cast that failed before playback, if it displaced what was on screen.
+
+    Skips the restore when the previous app is still in front, so a failed cast does
+    not relaunch an app the user is in the middle of using.
+    """
+    if previous_state is None or not previous_state.has_restorable_state:
+        return
+    app_id = previous_state.visible_app_id
+    if app_id:
+        now = await get_tv_state(
+            previous_state.device_ip,
+            apps={app_id: previous_state.visible_app_name or app_id},
+            fetch_youtube=False,
+        )
+        if now.visible_app_id == app_id:
+            return
+    await restore_tv_state(
+        previous_state, av_transport=av_transport, samsung_token=_samsung_token()
+    )
+
+
+async def _play_for(duration: int) -> bool:
     """Wait for the requested duration, or until Ctrl+C when duration is 0."""
     if duration > 0:
         print(f"\n⏱️  Playing for {duration} seconds...")
@@ -403,6 +444,197 @@ async def _wait_for_native_playback(duration: int) -> None:
             await asyncio.Event().wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         _uncancel_current_task()
+    return True
+
+
+def _start_hls_server(
+    hls_dir: str, tv_ip: str | None
+) -> tuple[ReusableThreadingHTTPServer, str] | None:
+    """Serve hls_dir to the TV. Returns (server, playlist URL), or None on failure."""
+    local_ip = get_local_ip(tv_ip)
+    handler_cls = functools.partial(QuietHandler, directory=hls_dir)
+    try:
+        server = ReusableThreadingHTTPServer((local_ip, HTTP_PORT), handler_cls)
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            print(
+                f"❌ Port {HTTP_PORT} is already in use. Stop the other tv-cast process and try again."
+            )
+        else:
+            print(
+                f"❌ Could not start local stream server on {local_ip}:{HTTP_PORT}: {e}"
+            )
+        return None
+
+    # A short poll interval keeps server.shutdown() from stalling the event loop.
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    port = server.server_address[1]
+    return server, f"http://{format_host_for_url(local_ip)}:{port}/playlist.m3u8"
+
+
+def _build_didl(title: str, url: str) -> str:
+    """Build the DIDL-Lite metadata describing an HLS stream."""
+    return f"""<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+                    xmlns:dc="http://purl.org/dc/elements/1.1/"
+                    xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+            <item id="0" parentID="-1" restricted="1">
+                <dc:title>{html.escape(title, quote=True)}</dc:title>
+                <upnp:class>object.item.videoItem</upnp:class>
+                <res protocolInfo="http-get:*:application/vnd.apple.mpegurl:*">{html.escape(url, quote=True)}</res>
+            </item>
+        </DIDL-Lite>"""
+
+
+async def _stream_to_tv(
+    av_transport: Any,
+    hls_dir: str,
+    title: str,
+    previous_state: TVStateSnapshot | None,
+    play_until_done: Callable[[], Awaitable[bool]],
+) -> bool:
+    """Serve an HLS directory, play it on the TV, then stop and restore the TV.
+
+    ``play_until_done`` runs while the TV is playing and returns whether playback
+    went well. However playback ends (finished, Ctrl+C or an error), the TV is
+    stopped, its previous state is restored and the local server is shut down.
+    """
+    global _active_playback_control_url
+
+    device = get_current_device() or {}
+    started = _start_hls_server(hls_dir, device.get("ip"))
+    if started is None:
+        await _restore_if_replaced(previous_state, av_transport)
+        return False
+    server, hls_url = started
+    print(f"\n🌐 Stream URL: {hls_url}")
+
+    may_be_playing = False
+    try:
+        try:
+            with contextlib.suppress(Exception):
+                await av_transport.action("Stop").async_call(InstanceID=0)
+
+            print("\n🎬 Loading stream...")
+            await av_transport.action("SetAVTransportURI").async_call(
+                InstanceID=0,
+                CurrentURI=hls_url,
+                CurrentURIMetaData=_build_didl(title, hls_url),
+            )
+            await asyncio.sleep(0.5)
+
+            print("▶️  Starting playback...")
+            # Set before the call: the TV may start playing even if its reply is lost.
+            may_be_playing = True
+            _active_playback_control_url = _resolve_control_url(device)
+            await av_transport.action("Play").async_call(InstanceID=0, Speed="1")
+
+            print("\n" + "=" * 60)
+            print("🎉 NOW PLAYING ON YOUR TV!")
+            print("=" * 60)
+            ok = await play_until_done()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            _uncancel_current_task()
+            may_be_playing = True
+            ok = True
+        except Exception as e:
+            print(f"❌ Error: {e}")
+            logger.debug("Casting failed", exc_info=True)
+            ok = False
+
+        if not may_be_playing:
+            await _restore_if_replaced(previous_state, av_transport)
+            return ok
+
+        print("\n⏹️  Stopping playback...")
+        try:
+            await av_transport.action("Stop").async_call(InstanceID=0)
+            print("   ✅ Stopped")
+        except Exception as e:  # e.g. the TV already stopped by itself
+            print(f"   ⚠️  TV did not confirm the stop: {e}")
+        # Left set if a second Ctrl+C interrupts the stop, so exit cleanup retries it.
+        _active_playback_control_url = None
+
+        if previous_state is not None:
+            await restore_tv_state(
+                previous_state,
+                av_transport=av_transport,
+                samsung_token=_samsung_token(),
+            )
+        return ok
+    finally:
+        server.shutdown()
+        with contextlib.suppress(OSError):
+            server.server_close()
+
+
+async def _connect_to_tv(interactive: bool | None) -> Any | None:
+    """Connect to the selected TV, reporting progress. Returns its AVTransport service."""
+    device = get_current_device()
+    print(f"\n📺 Connecting to {device['name'] if device else 'TV'}...")
+    av_transport, tv_name = await get_av_transport(interactive=interactive)
+    if not av_transport:
+        print("❌ Could not connect to TV")
+        return None
+    print(f"   ✅ Connected: {tv_name}")
+    return av_transport
+
+
+async def _cast_youtube_natively(
+    device: dict[str, Any],
+    video_id: str,
+    duration: int,
+    previous_state: TVStateSnapshot | None,
+) -> bool:
+    """Play a video in the TV's YouTube app, then stop it and restore the TV.
+
+    Returns False if the TV could not play it, leaving any restore to the caller.
+    """
+    token = device.get("samsung_token")
+    try:
+        if not await play_youtube_on_tv(device["ip"], video_id, samsung_token=token):
+            return False
+        await _play_for(duration)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        # Ctrl+C while the YouTube app was opening: clean up as if it had played.
+        _uncancel_current_task()
+
+    print("\n⏹️  Stopping YouTube playback...")
+    if await stop_youtube_on_tv(device["ip"]):
+        print("   ✅ Stopped")
+    else:
+        print("   ⚠️  Could not stop YouTube playback on the TV")
+    if previous_state is not None and previous_state.has_restorable_state:
+        await restore_tv_state(previous_state, samsung_token=token)
+    return True
+
+
+async def _prepare_hls(video_path: str) -> tuple[str, str] | None:
+    """Download (if needed) and convert a video. Returns (HLS directory, video name)."""
+    cancel_event = threading.Event()
+    try:
+        if is_youtube_url(video_path):
+            downloaded = await asyncio.to_thread(
+                download_youtube, video_path, cancel_event
+            )
+            if not downloaded:
+                return None
+            video_path = downloaded
+
+        video_path = await asyncio.to_thread(os.path.abspath, video_path)
+        video_name = os.path.basename(video_path)
+        print(f"\n🎬 Video: {video_name}")
+        playlist_path = await asyncio.to_thread(
+            convert_to_hls, video_path, cancel_event
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        cancel_event.set()
+        _uncancel_current_task()
+        return None
+    except OSError as e:  # e.g. disk full or unreadable file
+        print(f"❌ Could not prepare video: {e}")
+        logger.debug("Preparing video failed", exc_info=True)
+        return None
+    return (os.path.dirname(playlist_path), video_name) if playlist_path else None
 
 
 async def cast_video(
@@ -412,8 +644,6 @@ async def cast_video(
     restore: bool = True,
 ) -> bool:
     """Cast video to Samsung TV."""
-    global _active_playback_control_url
-
     current_device = get_current_device()
     if not current_device:
         print("❌ No device selected. Use --scan and --device IP to set one.")
@@ -423,9 +653,7 @@ async def cast_video(
     print("📺 Samsung TV Video Caster")
     print("=" * 60)
 
-    cancel_event = threading.Event()
     pre_native_state: TVStateSnapshot | None = None
-
     if is_youtube_url(video_path):
         print(f"\n🎬 YouTube: {video_path}")
         yt_id = extract_youtube_video_id(video_path)
@@ -433,202 +661,35 @@ async def cast_video(
             # Snapshot the TV *before* the native attempt: a failed attempt may still
             # have launched the YouTube app, which must not be mistaken for the
             # user's previous app when falling back to DLNA.
-            pre_cast_state = await _capture_app_state(current_device, restore=restore)
-            played_natively = await play_youtube_on_tv(
-                current_device["ip"],
-                yt_id,
-                samsung_token=current_device.get("samsung_token"),
-            )
-            if played_natively:
-                await _wait_for_native_playback(duration)
-                print("\n⏹️  Stopping YouTube playback...")
-                if await stop_youtube_on_tv(current_device["ip"]):
-                    print("   ✅ Stopped")
-                else:
-                    print("   ⚠️  Could not stop YouTube playback on the TV")
-                if pre_cast_state is not None and pre_cast_state.has_restorable_state:
-                    await restore_tv_state(
-                        pre_cast_state,
-                        samsung_token=current_device.get("samsung_token"),
-                    )
+            pre_native_state = await _capture_app_state(current_device, restore=restore)
+            if await _cast_youtube_natively(
+                current_device, yt_id, duration, pre_native_state
+            ):
                 return True
             print(
                 "   ⚠️  Native YouTube cast unavailable; falling back to yt-dlp + DLNA HLS..."
             )
-            pre_native_state = pre_cast_state
-
-        try:
-            downloaded = await asyncio.to_thread(
-                download_youtube, video_path, cancel_event
-            )
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            cancel_event.set()
-            _uncancel_current_task()
-            return False
-        if not downloaded:
-            return False
-        video_path = downloaded
     elif not await asyncio.to_thread(os.path.exists, video_path):
         print(f"❌ File not found: {video_path}")
         return False
 
-    video_path = await asyncio.to_thread(os.path.abspath, video_path)
-    video_name = os.path.basename(video_path)
-    print(f"\n🎬 Video: {video_name}")
-
-    try:
-        playlist_path = await asyncio.to_thread(
-            convert_to_hls, video_path, cancel_event
-        )
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        cancel_event.set()
-        _uncancel_current_task()
-        return False
-    if not playlist_path:
+    prepared = await _prepare_hls(video_path)
+    av_transport = await _connect_to_tv(interactive) if prepared else None
+    if prepared is None or av_transport is None:
+        await _restore_if_replaced(pre_native_state)
         return False
 
-    cache_dir = os.path.dirname(playlist_path)
-
-    device_name = current_device["name"]
-    print(f"\n📺 Connecting to {device_name}...")
-    av_transport, tv_name = await get_av_transport(interactive=interactive)
-
-    if not av_transport:
-        print("❌ Could not connect to TV")
-        return False
-
-    print(f"   ✅ Connected: {tv_name}")
+    hls_dir, video_name = prepared
     previous_state = await _capture_previous_state(
         get_current_device(), av_transport, restore=restore, app_state=pre_native_state
     )
-
-    local_ip = get_local_ip()
-    handler_cls = functools.partial(QuietHandler, directory=cache_dir)
-
-    try:
-        server = ReusableThreadingHTTPServer((local_ip, HTTP_PORT), handler_cls)
-    except OSError as e:
-        if e.errno in (48, 98):
-            print(
-                f"❌ Port {HTTP_PORT} is already in use. Stop the other tv-cast process and try again."
-            )
-        else:
-            print(
-                f"❌ Could not start local stream server on {local_ip}:{HTTP_PORT}: {e}"
-            )
-        return False
-
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    server_thread.start()
-
-    bound_port = server.server_address[1]
-    hls_url = f"http://{format_host_for_url(local_ip)}:{bound_port}/playlist.m3u8"
-    print(f"\n🌐 Stream URL: {hls_url}")
-
-    playback_started = False
-    try:
-        escaped_video_name = html.escape(video_name, quote=True)
-        escaped_hls_url = html.escape(hls_url, quote=True)
-        didl = f"""<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
-                    xmlns:dc="http://purl.org/dc/elements/1.1/"
-                    xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
-            <item id="0" parentID="-1" restricted="1">
-                <dc:title>{escaped_video_name}</dc:title>
-                <upnp:class>object.item.videoItem</upnp:class>
-                <res protocolInfo="http-get:*:application/vnd.apple.mpegurl:*">{escaped_hls_url}</res>
-            </item>
-        </DIDL-Lite>"""
-
-        try:
-            stop = av_transport.action("Stop")
-            await stop.async_call(InstanceID=0)
-        except Exception:
-            logger.debug("Best-effort step failed", exc_info=True)
-
-        print("\n🎬 Loading video...")
-        set_uri = av_transport.action("SetAVTransportURI")
-        await set_uri.async_call(
-            InstanceID=0, CurrentURI=hls_url, CurrentURIMetaData=didl
-        )
-
-        await asyncio.sleep(0.5)
-
-        print("▶️  Starting playback...")
-        play = av_transport.action("Play")
-        await play.async_call(InstanceID=0, Speed="1")
-        playback_started = True
-
-        active_device = get_current_device()
-        if active_device:
-            _active_playback_control_url = _resolve_control_url(active_device)
-
-        print("\n" + "=" * 60)
-        print("🎉 NOW PLAYING ON YOUR TV!")
-        print("=" * 60)
-
-        if duration > 0:
-            print(f"\n⏱️  Playing for {duration} seconds...")
-            await asyncio.sleep(duration)
-        else:
-            print("\n⏱️  Press Ctrl+C to stop and return to menu")
-            try:
-                await asyncio.Event().wait()
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                _uncancel_current_task()
-
-        print("\n⏹️  Stopping playback...")
-        stop = av_transport.action("Stop")
-        await stop.async_call(InstanceID=0)
-        _active_playback_control_url = None
-        print("   ✅ Stopped")
-        if previous_state is not None:
-            dev = get_current_device()
-            token = dev.get("samsung_token") if dev else None
-            await restore_tv_state(
-                previous_state, av_transport=av_transport, samsung_token=token
-            )
-
-        return True
-
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        _uncancel_current_task()
-        print("\n⏹️  Stopping playback...")
-        try:
-            stop = av_transport.action("Stop")
-            await stop.async_call(InstanceID=0)
-            print("   ✅ Stopped")
-        except Exception:
-            logger.debug("Best-effort step failed", exc_info=True)
-        _active_playback_control_url = None
-        if previous_state is not None:
-            dev = get_current_device()
-            token = dev.get("samsung_token") if dev else None
-            await restore_tv_state(
-                previous_state, av_transport=av_transport, samsung_token=token
-            )
-        return True
-
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        logger.debug("Casting failed", exc_info=True)
-        if playback_started:
-            with contextlib.suppress(Exception):
-                stop = av_transport.action("Stop")
-                await stop.async_call(InstanceID=0)
-            _active_playback_control_url = None
-            if previous_state is not None:
-                dev = get_current_device()
-                token = dev.get("samsung_token") if dev else None
-                await restore_tv_state(
-                    previous_state, av_transport=av_transport, samsung_token=token
-                )
-        return False
-
-    finally:
-        _active_playback_control_url = None
-        server.shutdown()
-        with contextlib.suppress(socket.error):
-            server.server_close()
+    return await _stream_to_tv(
+        av_transport,
+        hls_dir,
+        video_name,
+        previous_state,
+        lambda: _play_for(duration),
+    )
 
 
 async def _drain_async_stream(
@@ -684,10 +745,7 @@ async def cast_live_hls(
     restore: bool = True,
 ) -> bool:
     """Stream a real-time rolling HLS feed produced by ffmpeg directly to the TV."""
-    global _active_playback_control_url
-
-    current_device = get_current_device()
-    if not current_device:
+    if not get_current_device():
         print("❌ No device selected. Use --scan and --device IP to set one.")
         return False
 
@@ -695,13 +753,9 @@ async def cast_live_hls(
     print(f"🔴 Live Casting: {title}")
     print("=" * 60)
 
-    device_name = current_device["name"]
-    print(f"\n📺 Connecting to {device_name}...")
-    av_transport, tv_name = await get_av_transport(interactive=interactive)
-    if not av_transport:
-        print("❌ Could not connect to TV")
+    av_transport = await _connect_to_tv(interactive)
+    if av_transport is None:
         return False
-    print(f"   ✅ Connected: {tv_name}")
     previous_state = await _capture_previous_state(
         get_current_device(), av_transport, restore=restore
     )
@@ -710,6 +764,7 @@ async def cast_live_hls(
     try:
         process = await asyncio.create_subprocess_exec(
             *ffmpeg_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -720,77 +775,12 @@ async def cast_live_hls(
     stderr_lines: deque[str] = deque(maxlen=200)
     stderr_task = asyncio.create_task(_drain_async_stream(process.stderr, stderr_lines))
 
-    server: ReusableThreadingHTTPServer | None = None
-    playback_started = False
-    try:
-        playlist_path = os.path.join(hls_dir, "playlist.m3u8")
-        ready = await _wait_for_live_playlist(
-            playlist_path, process, min_segments=2, timeout=startup_timeout
-        )
-        if not ready:
-            stderr_tail = "".join(stderr_lines)[-500:]
-            print(f"❌ Live stream failed to start: {stderr_tail}")
-            return False
+    async def encoder_errors() -> str:
+        if process.returncode is not None:
+            await asyncio.wait({stderr_task}, timeout=1.0)
+        return "".join(stderr_lines)[-500:]
 
-        local_ip = get_local_ip()
-        handler_cls = functools.partial(QuietHandler, directory=hls_dir)
-        try:
-            server = ReusableThreadingHTTPServer((local_ip, HTTP_PORT), handler_cls)
-        except OSError as e:
-            if e.errno in (48, 98):
-                print(
-                    f"❌ Port {HTTP_PORT} is already in use. Stop the other tv-cast process and try again."
-                )
-            else:
-                print(
-                    f"❌ Could not start local stream server on {local_ip}:{HTTP_PORT}: {e}"
-                )
-            return False
-
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-
-        bound_port = server.server_address[1]
-        hls_url = f"http://{format_host_for_url(local_ip)}:{bound_port}/playlist.m3u8"
-        print(f"\n🌐 Live Stream URL: {hls_url}")
-
-        escaped_title = html.escape(title, quote=True)
-        escaped_hls_url = html.escape(hls_url, quote=True)
-        didl = f"""<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
-                    xmlns:dc="http://purl.org/dc/elements/1.1/"
-                    xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
-            <item id="0" parentID="-1" restricted="1">
-                <dc:title>{escaped_title}</dc:title>
-                <upnp:class>object.item.videoItem</upnp:class>
-                <res protocolInfo="http-get:*:application/vnd.apple.mpegurl:*">{escaped_hls_url}</res>
-            </item>
-        </DIDL-Lite>"""
-
-        with contextlib.suppress(Exception):
-            stop = av_transport.action("Stop")
-            await stop.async_call(InstanceID=0)
-
-        print("\n🎬 Loading live stream...")
-        set_uri = av_transport.action("SetAVTransportURI")
-        await set_uri.async_call(
-            InstanceID=0, CurrentURI=hls_url, CurrentURIMetaData=didl
-        )
-
-        await asyncio.sleep(0.5)
-
-        print("▶️  Starting live playback...")
-        play = av_transport.action("Play")
-        await play.async_call(InstanceID=0, Speed="1")
-        playback_started = True
-
-        active_device = get_current_device()
-        if active_device:
-            _active_playback_control_url = _resolve_control_url(active_device)
-
-        print("\n" + "=" * 60)
-        print("🔴 LIVE ON YOUR TV!")
-        print("=" * 60)
-
+    async def play_until_done() -> bool:
         if duration > 0:
             print(f"\n⏱️  Streaming live for {duration} seconds...")
             with contextlib.suppress(TimeoutError):
@@ -798,55 +788,29 @@ async def cast_live_hls(
         else:
             print("\n⏱️  Streaming live indefinitely — press Ctrl+C to stop")
             await process.wait()
-
-        print("\n⏹️  Stopping live stream...")
-        stop = av_transport.action("Stop")
-        await stop.async_call(InstanceID=0)
-        _active_playback_control_url = None
-        print("   ✅ Stopped")
-        if previous_state is not None:
-            dev = get_current_device()
-            token = dev.get("samsung_token") if dev else None
-            await restore_tv_state(
-                previous_state, av_transport=av_transport, samsung_token=token
-            )
+        if process.returncode:
+            print(f"❌ Live encoder stopped unexpectedly: {await encoder_errors()}")
+            return False
         return True
 
+    try:
+        ready = await _wait_for_live_playlist(
+            os.path.join(hls_dir, "playlist.m3u8"), process, timeout=startup_timeout
+        )
+        if not ready:
+            print(f"❌ Live stream failed to start: {await encoder_errors()}")
+            return False
+        return await _stream_to_tv(
+            av_transport, hls_dir, title, previous_state, play_until_done
+        )
     except (KeyboardInterrupt, asyncio.CancelledError):
         _uncancel_current_task()
-        print("\n⏹️  Stopping live stream...")
-        with contextlib.suppress(Exception):
-            stop = av_transport.action("Stop")
-            await stop.async_call(InstanceID=0)
-            print("   ✅ Stopped")
-        _active_playback_control_url = None
-        if previous_state is not None:
-            dev = get_current_device()
-            token = dev.get("samsung_token") if dev else None
-            await restore_tv_state(
-                previous_state, av_transport=av_transport, samsung_token=token
-            )
-        return True
-
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        if playback_started:
-            with contextlib.suppress(Exception):
-                stop = av_transport.action("Stop")
-                await stop.async_call(InstanceID=0)
-            _active_playback_control_url = None
-            if previous_state is not None:
-                dev = get_current_device()
-                token = dev.get("samsung_token") if dev else None
-                await restore_tv_state(
-                    previous_state, av_transport=av_transport, samsung_token=token
-                )
+        print("\n❌ Live stream cancelled")
         return False
-
     finally:
-        _active_playback_control_url = None
         if process.returncode is None:
-            process.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=3.0)
             except TimeoutError:
@@ -855,10 +819,6 @@ async def cast_live_hls(
         stderr_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await stderr_task
-        if server is not None:
-            server.shutdown()
-            with contextlib.suppress(socket.error):
-                server.server_close()
 
 
 async def cast_live_rio(

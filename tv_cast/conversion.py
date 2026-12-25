@@ -1,5 +1,7 @@
 """Video conversion to HLS format."""
 
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -21,14 +23,28 @@ logger = logging.getLogger(__name__)
 RIO_CACHE_PREFIX = "rio_dancing_"
 
 
+# Leaves room for suffixes such as ".tmp.<pid>" within the usual 255-byte name limit.
+_MAX_CACHE_KEY_BYTES = 200
+
+
+def _make_cache_key(raw: str) -> str:
+    """Turn a cache key into a safe filename, shortening long ones with a hash."""
+    key = "".join(c if c.isalnum() or c in "._-" else "_" for c in raw)
+    encoded = key.encode("utf-8")
+    if len(encoded) <= _MAX_CACHE_KEY_BYTES:
+        return key
+    digest = hashlib.sha256(raw.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    prefix = encoded[: _MAX_CACHE_KEY_BYTES - 17].decode("utf-8", errors="ignore")
+    return f"{prefix}_{digest}"
+
+
 def get_cache_dir(video_path: str) -> str:
     """Get cache directory for a video file."""
     video_name = os.path.basename(video_path)
     video_mtime = os.path.getmtime(video_path)
     video_size = os.path.getsize(video_path)
 
-    cache_key = f"{video_name}_{video_size}_{int(video_mtime)}"
-    cache_key = "".join(c if c.isalnum() or c in "._-" else "_" for c in cache_key)
+    cache_key = _make_cache_key(f"{video_name}_{video_size}_{int(video_mtime)}")
 
     return os.path.join(HLS_CACHE_DIR, cache_key)
 
@@ -55,6 +71,43 @@ def is_cached(video_path: str) -> tuple[bool, str]:
     return False, cache_dir
 
 
+def run_media_tool(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ffmpeg/ffprobe to completion, capturing output.
+
+    stdin is closed because ffmpeg reads it for keyboard commands: a stray "q" would
+    end the job early with a success status. Undecodable output (media tags are often
+    not UTF-8) is replaced rather than raised.
+    """
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def render_cached_video(cmd: list[str], tmp_path: str, output_path: str) -> str | None:
+    """Run an ffmpeg command writing tmp_path, then publish it as output_path.
+
+    Returns None on success or an error message. Partial output is always removed,
+    including on Ctrl+C.
+    """
+    try:
+        result = run_media_tool(cmd)
+        if result.returncode != 0:
+            return result.stderr[-500:]
+        os.replace(tmp_path, output_path)
+        return None
+    except FileNotFoundError:
+        return "ffmpeg not found. Please install ffmpeg and try again."
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp_path)
+
+
 def check_video_codec(input_file: str) -> tuple[str, float]:
     """Check if video is H.264 and get duration."""
     probe_cmd = [
@@ -70,7 +123,7 @@ def check_video_codec(input_file: str) -> tuple[str, float]:
         input_file,
     ]
     try:
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, check=False)
+        result = run_media_tool(probe_cmd)
     except FileNotFoundError:
         return "", 0.0
 
@@ -230,9 +283,14 @@ def convert_to_hls(
     try:
         process = subprocess.Popen(
             cmd,
+            # ffmpeg treats "q" on stdin as "finish now, successfully", which would
+            # cache a truncated video as complete.
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
     except FileNotFoundError:
@@ -351,8 +409,9 @@ def image_to_video(image_path: str, duration: int = 10) -> str | None:
 
     image_mtime = os.path.getmtime(image_path)
     image_size = os.path.getsize(image_path)
-    cache_key = f"{image_name}_{image_size}_{int(image_mtime)}_{duration}s"
-    cache_key = "".join(c if c.isalnum() or c in "._-" else "_" for c in cache_key)
+    cache_key = _make_cache_key(
+        f"{image_name}_{image_size}_{int(image_mtime)}_{duration}s"
+    )
     output_path = os.path.join(IMAGE_CACHE_DIR, f"{cache_key}.mp4")
 
     if os.path.exists(output_path):
@@ -387,19 +446,11 @@ def image_to_video(image_path: str, duration: int = 10) -> str | None:
         tmp_output_path,
     ]
 
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except FileNotFoundError:
-        print("❌ ffmpeg not found. Please install ffmpeg and try again.")
+    error = render_cached_video(cmd, tmp_output_path, output_path)
+    if error is not None:
+        print(f"❌ Failed to convert image: {error}")
         return None
 
-    if result.returncode != 0:
-        if os.path.exists(tmp_output_path):
-            os.remove(tmp_output_path)
-        print(f"❌ Failed to convert image: {result.stderr}")
-        return None
-
-    os.replace(tmp_output_path, output_path)
     print(f"   ✅ Created {duration}s video")
     return output_path
 

@@ -12,14 +12,22 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 
-def get_local_ip() -> str:
-    """Get local IP address."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        try:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-        except OSError:
-            return "127.0.0.1"
+def get_local_ip(target: str | None = None) -> str:
+    """Get the local IPv4 address used to reach ``target`` (default: the internet).
+
+    Passing the TV's address picks the right interface when a VPN or second network
+    owns the default route. Connecting a UDP socket sends no traffic.
+    """
+    for host in (target, "8.8.8.8"):
+        if not host:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect((host, 80))
+                return s.getsockname()[0]
+            except OSError:
+                continue
+    return "127.0.0.1"
 
 
 def get_local_subnet() -> str:

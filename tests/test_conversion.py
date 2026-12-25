@@ -297,3 +297,115 @@ def test_cache_counters_ignore_temp_files_and_split_rio(tmp_path, monkeypatch):
     assert conversion.count_image_cache_entries() == 2
     assert conversion.count_image_cache_entries(include_rio=False) == 1
     assert conversion.count_rio_cache_entries() == 1
+
+
+def test_long_filenames_get_short_distinct_cache_names(tmp_path):
+    names = []
+    for ending in ("a", "b"):
+        video = tmp_path / ("é" * 120 + ending + ".mp4")
+        video.write_bytes(b"x")
+        os.utime(video, (1, 1))
+        names.append(os.path.basename(conversion.get_cache_dir(str(video))))
+    assert names[0] != names[1]
+    assert all(len(n.encode()) <= 200 for n in names)
+
+    short = tmp_path / "my clip.mp4"
+    short.write_bytes(b"x")
+    os.utime(short, (1, 1))
+    # Unchanged for normal names, so existing caches stay valid.
+    assert os.path.basename(conversion.get_cache_dir(str(short))) == "my_clip.mp4_1_1"
+
+
+def _fake_ffmpeg(monkeypatch, script):
+    """Run a Python script in place of ffmpeg; argv[1] is the output playlist."""
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd, **kwargs):
+        return real_popen([sys.executable, "-c", script, cmd[-1]], **kwargs)
+
+    monkeypatch.setattr(conversion, "check_video_codec", lambda _: ("h264", 4.0))
+    monkeypatch.setattr(conversion.subprocess, "Popen", fake_popen)
+
+
+def test_convert_survives_non_utf8_ffmpeg_output(tmp_path, monkeypatch):
+    """Undecodable stderr used to kill the reader thread and hang ffmpeg."""
+    _fake_ffmpeg(
+        monkeypatch,
+        "import sys\n"
+        "sys.stderr.buffer.write(b'title: \\xff\\xfe\\n' + b'x' * 500000)\n"
+        "sys.stderr.flush()\n"
+        "sys.stdout.buffer.write(b'junk \\xff\\nout_time=N/A\\nout_time=00:00:02.0\\n')\n"
+        "open(sys.argv[1], 'w').write('#EXT-X-ENDLIST')\n",
+    )
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    cancel = threading.Event()
+    guard = threading.Timer(10.0, cancel.set)  # Fail rather than hang
+    guard.start()
+    try:
+        assert conversion.convert_to_hls(str(video), cancel) is not None
+    finally:
+        guard.cancel()
+
+
+def test_convert_does_not_give_ffmpeg_the_keyboard(tmp_path, monkeypatch):
+    """ffmpeg treats 'q' on stdin as 'finish now', which cached truncated videos."""
+    _fake_ffmpeg(
+        monkeypatch,
+        "import sys\n"
+        "assert sys.stdin.read() == ''\n"
+        "open(sys.argv[1], 'w').write('#EXT-X-ENDLIST')\n",
+    )
+    read_fd, write_fd = os.pipe()
+    saved_stdin = os.dup(0)
+    os.write(write_fd, b"q")
+    os.close(write_fd)
+    os.dup2(read_fd, 0)
+    try:
+        video = tmp_path / "clip.mp4"
+        video.write_bytes(b"x")
+        assert conversion.convert_to_hls(str(video)) is not None
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        os.close(read_fd)
+
+
+def test_convert_failure_reports_error_and_removes_partial_output(
+    tmp_path, monkeypatch, capsys
+):
+    _fake_ffmpeg(monkeypatch, "import sys; sys.stderr.write('bad input'); sys.exit(1)")
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    assert conversion.convert_to_hls(str(video)) is None
+    assert "bad input" in capsys.readouterr().out
+    assert os.listdir(conversion.HLS_CACHE_DIR) == []
+
+
+@pytest.mark.parametrize("outcome", ["error", "interrupt"])
+def test_render_cached_video_removes_partial_output(tmp_path, monkeypatch, outcome):
+    tmp, out = tmp_path / "v.tmp.mp4", tmp_path / "v.mp4"
+
+    def fake_run(cmd):
+        tmp.write_bytes(b"partial")
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(cmd, 1, "", "broken")
+
+    monkeypatch.setattr(conversion, "run_media_tool", fake_run)
+    if outcome == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            conversion.render_cached_video([], str(tmp), str(out))
+    else:
+        assert conversion.render_cached_video([], str(tmp), str(out)) == "broken"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("stdout", ["not json", '{"format": {"duration": "N/A"}}'])
+def test_check_video_codec_tolerates_bad_probe_output(monkeypatch, stdout):
+    monkeypatch.setattr(
+        conversion,
+        "run_media_tool",
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout, ""),
+    )
+    assert conversion.check_video_codec("x.mp4") == ("", 0.0)

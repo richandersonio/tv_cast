@@ -318,7 +318,7 @@ async def test_full_local_dlna_cast_and_stop_integration(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIG_FILE", str(tmp_path / "config.json"))
     monkeypatch.setattr(conversion, "HLS_CACHE_DIR", str(tmp_path / "hls"))
     monkeypatch.setattr(casting, "HTTP_PORT", 0)
-    monkeypatch.setattr(casting, "get_local_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(casting, "get_local_ip", lambda _target=None: "127.0.0.1")
 
     events = []
     fetched_playlist = []

@@ -91,3 +91,47 @@ def test_ping_host_uses_platform_appropriate_timeout_units(monkeypatch):
     monkeypatch.setattr(utils.platform, "system", lambda: "Windows")
     assert ping_host("192.168.1.10", timeout=0.5)
     assert seen_cmds[-1] == ["ping", "-n", "1", "-w", "500", "192.168.1.10"]
+
+
+def _fake_routes(monkeypatch, routes):
+    class FakeSocket:
+        def __init__(self, *args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def connect(self, address):
+            if address[0] not in routes:
+                raise OSError("no route")
+            self.local = routes[address[0]]
+
+        def getsockname(self):
+            return self.local, 0
+
+    monkeypatch.setattr(utils.socket, "socket", FakeSocket)
+
+
+def test_get_local_ip_uses_the_interface_that_reaches_the_tv(monkeypatch):
+    _fake_routes(monkeypatch, {"8.8.8.8": "10.8.0.2", "192.168.1.50": "192.168.1.7"})
+    assert utils.get_local_ip() == "10.8.0.2"  # e.g. a VPN
+    assert utils.get_local_ip("192.168.1.50") == "192.168.1.7"
+    assert utils.get_local_ip("fe80::1") == "10.8.0.2"
+    _fake_routes(monkeypatch, {})
+    assert utils.get_local_ip("192.168.1.50") == "127.0.0.1"
+
+
+def test_network_helpers_report_failure(monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("down")
+
+    monkeypatch.setattr(utils.subprocess, "run", fail)
+    monkeypatch.setattr(utils.socket, "gethostbyaddr", fail)
+    monkeypatch.setattr(utils.socket, "create_connection", fail)
+    assert ping_host("192.168.1.10") is False
+    assert utils.get_hostname("192.168.1.10") is None
+    assert utils.check_port("192.168.1.10", 80) is False
+    assert not is_youtube_url("http://[bad")

@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import time
 from types import SimpleNamespace
@@ -249,3 +250,116 @@ async def test_discover_all_devices_preserves_partial_arp_results_on_timeout(
 
     devices = await discovery.discover_all_devices(timeout=1)
     assert [d["ip"] for d in devices] == ["192.168.1.88"]
+
+
+async def test_discover_dlna_waits_for_tvs_that_answer_late(monkeypatch):
+    """The SSDP search ends without waiting for descriptions still being fetched."""
+    av = SimpleNamespace(
+        service_type="urn:schemas-upnp-org:service:AVTransport:1", control_url="/ctl"
+    )
+
+    class Factory:
+        def __init__(self, requester):
+            pass
+
+        async def async_create_device(self, location):
+            if "broken" in location:
+                raise ConnectionError
+            if "stuck" in location:
+                await asyncio.sleep(30)
+            await asyncio.sleep(0.1)
+            services = {} if "speaker" in location else {"a": av}
+            return SimpleNamespace(friendly_name="Den TV", services=services)
+
+    tasks = []
+
+    async def fake_search(async_callback, **kwargs):
+        for host in ("192.168.1.5", "192.168.1.5", "broken", "speaker", "stuck"):
+            response = {"location": f"http://{host}:9197/dmr"}
+            tasks.append(asyncio.create_task(async_callback(response)))
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(discovery, "_DESCRIBE_GRACE", 0.5)
+    monkeypatch.setattr("async_upnp_client.client_factory.UpnpFactory", Factory)
+    monkeypatch.setattr("async_upnp_client.search.async_search", fake_search)
+    assert await discovery.discover_dlna_devices(timeout=1) == [
+        {
+            "name": "Den TV",
+            "ip": "192.168.1.5",
+            "port": 9197,
+            "location": "http://192.168.1.5:9197/dmr",
+            "type": "dlna",
+            "castable": True,
+            "control_url": "http://192.168.1.5:9197/ctl",
+        }
+    ]
+
+
+def test_arp_on_macos_skips_dns_and_pads_mac_addresses(monkeypatch):
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return SimpleNamespace(
+            returncode=0,
+            stdout="? (192.168.1.9) at 0:17:f2:1:2:3 on en0\n"
+            "? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0\n",
+        )
+
+    monkeypatch.setattr(discovery.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(discovery.subprocess, "run", fake_run)
+    devices = discovery.scan_arp_table()
+    assert commands == [["arp", "-an"]]
+    assert devices == [{"ip": "192.168.1.9", "mac": "00:17:F2:01:02:03"}]
+    assert discovery.get_mac_vendor(devices[0]["mac"]) == "Apple"
+    assert discovery.get_mac_vendor("") is None
+
+
+def test_discover_network_hosts_merges_arp_and_ping_results(monkeypatch):
+    arp = [
+        {"ip": "192.168.1.9", "mac": "00:17:F2:01:02:03"},
+        {"ip": "192.168.1.10", "mac": "78:BD:BC:01:02:03"},
+        {"ip": "192.168.1.11", "mac": "00:1A:79:01:02:03"},
+        {"ip": "192.168.1.12", "mac": "12:34:56:01:02:03"},
+        {"ip": "224.0.0.251", "mac": "01:00:5E:00:00:FB"},
+    ]
+    names = {"192.168.1.9": "macbook.lan", "192.168.1.20": "nas.lan"}
+    pinged = []
+
+    def ping(ip, timeout):
+        pinged.append(ip)
+        return ip == "192.168.1.20"
+
+    monkeypatch.setattr(discovery, "scan_arp_table", lambda: arp)
+    monkeypatch.setattr(discovery, "get_hostname", names.get)
+    monkeypatch.setattr(discovery, "get_local_ip", lambda: "192.168.1.7")
+    monkeypatch.setattr(discovery, "get_local_subnet", lambda: "192.168.1")
+    monkeypatch.setattr(discovery, "ping_host", ping)
+
+    found = {d["ip"]: d for d in discovery.discover_network_hosts(timeout=5)}
+    assert {ip: (d["name"], d["type"]) for ip, d in found.items()} == {
+        "192.168.1.9": ("macbook (192.168.1.9)", "apple"),
+        "192.168.1.10": ("Samsung Device (192.168.1.10)", "samsung"),
+        "192.168.1.11": ("Tesla Device (192.168.1.11)", "tesla"),
+        "192.168.1.12": ("Device (192.168.1.12)", "unknown"),
+        "192.168.1.20": ("nas (192.168.1.20)", "unknown"),
+    }
+    assert "192.168.1.7" not in pinged  # Never pings itself
+    assert "192.168.1.9" not in pinged  # Already known from ARP
+
+
+@pytest.mark.parametrize(
+    ("service", "expected"),
+    [
+        ("_googlecast._tcp", "chromecast"),
+        ("_spotify-connect._tcp", "spotify"),
+        ("_hap._tcp", "homekit"),
+        ("_companion-link._tcp", "apple"),
+        ("_smb._tcp", "file-share"),
+        ("_ipp._tcp", "printer"),
+        ("_ssh._tcp", "computer"),
+        ("_device-info._tcp", "unknown"),
+    ],
+)
+def test_classify_mdns_service(service, expected):
+    assert discovery._classify_mdns_service(service)[0] == expected

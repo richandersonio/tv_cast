@@ -8,7 +8,6 @@ from .config import (
     APP_VERSION,
     SAMPLE_YOUTUBE_TITLE,
     SAMPLE_YOUTUBE_URL,
-    YOUTUBE_CACHE_DIR,
     forget_device,
     get_current_device,
     save_config,
@@ -24,7 +23,7 @@ from .conversion import (
 from .discovery import discover_all_devices, discover_dlna_devices
 from .rio import create_dancing_rio_video
 from .utils import format_size, get_device_icon, is_youtube_url, prompt_input
-from .youtube import find_cached_youtube_videos
+from .youtube import find_cached_youtube_videos, list_finished_downloads
 
 
 def find_video_files(directory: str = ".") -> list[tuple[str, int, bool]]:
@@ -296,10 +295,7 @@ def main_menu() -> str:
         print("\n   ⚠️  No device selected")
 
     cache_count = count_hls_cache_entries()
-    if os.path.exists(YOUTUBE_CACHE_DIR):
-        cache_count += len(
-            [f for f in os.listdir(YOUTUBE_CACHE_DIR) if f.endswith(".mp4")]
-        )
+    cache_count += len(list_finished_downloads())
     cache_count += count_image_cache_entries()
 
     print("\n   1. 🎬 TV Playback - cast videos/images")
