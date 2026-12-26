@@ -2,6 +2,10 @@
 
 Date-based history of key changes to `tv-cast`, newest first.
 
+## 2026-12-25
+
+- **Python compatibility** — Local development uses Python 3.15. The package still supports Python 3.11 and newer.
+
 ## 2026-11-25
 
 - **Native YouTube casting — cleaner finish:** After a native YouTube cast stops, the TV's YouTube app now closes instead of staying on its home screen.

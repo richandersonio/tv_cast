@@ -4,7 +4,7 @@ Cast local videos, YouTube links and images to your Samsung TV over DLNA, from
 the command line or an interactive menu.
 
 [![CI](https://github.com/richandersonio/tv_cast/actions/workflows/ci.yml/badge.svg)](https://github.com/richandersonio/tv_cast/actions/workflows/ci.yml)
-[![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue)](pyproject.toml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ## Features
@@ -23,7 +23,7 @@ the command line or an interactive menu.
 
 ## Requirements
 
-- Python 3.11 or newer, managed with [uv](https://docs.astral.sh/uv/)
+- Python 3.11 or newer (development uses 3.15), managed with [uv](https://docs.astral.sh/uv/)
 - [ffmpeg](https://ffmpeg.org/) on your `PATH`
 - A Samsung TV (or other DLNA renderer) on the same network
 - Optional: [deno](https://deno.com/) for more reliable YouTube format extraction
